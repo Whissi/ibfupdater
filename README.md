@@ -14,7 +14,7 @@ ibfupdater --quiet --logger --enable-caching --keep 3 \
 The output directory must already exist and be writable. Run as the account
 that should own the file; root is not required. The output must be a regular
 file or a new filename. Symlinks, directories and other special files are
-rejected, as are filenames ending in `.`, `ibfu-meta` or `ibfu-lock`.
+rejected. The name `.ibfu` is reserved, as are filenames ending in `.`, `ibfu-meta` or `ibfu-lock`.
 
 Requirements: Bash 4.2 or newer, curl, awk with `fflush`, util-linux `flock`,
 GNU coreutils and `cmp`. `logger` is needed for `--logger`. curl determines
@@ -29,7 +29,7 @@ redirects to local `file:` URLs are rejected.
 - A complete HTTP 200 response can replace the output. HTTP 304 is accepted
   only after a conditional request for a matching local file. Partial content,
   other HTTP statuses and curl failures leave the active file unchanged.
-- `--enable-caching` stores metadata in `.<filename>.ibfu-meta`, with mode
+- `--enable-caching` stores metadata in `.ibfu/.<filename>.ibfu-meta`, with mode
   `0600`. Strong and weak ETags are supported. `--disable-etag` selects the
   Last-Modified fallback when available.
 - Only validators from the final response are saved; redirect and proxy
@@ -54,9 +54,13 @@ the total runtime can exceed 60 seconds when retries occur.
 
 ## Publication, backups and overlapping runs
 
-Downloads and backup copies are staged in a private `.ibfu.<random>` directory
-inside the output directory. This keeps publication on the same filesystem:
-the active file is replaced by an atomic rename, with no interval where its
+Each output directory has a persistent `.ibfu` subdirectory for lock files,
+cache metadata and temporary work. The updater creates it with mode `0700`.
+Use the same account for updates in that directory, or provision a trusted
+shared directory with suitable permissions. Symlinks and separate mounts
+are unsupported. Downloads and backup copies are staged in private
+`.ibfu/tmp.<random>` directories on the same filesystem as the output.
+During publication, the active file is replaced by an atomic rename, with no interval where its
 name is missing. Existing ownership and permission bits are preserved; new
 files use the invoking account and its umask. Other inode attributes, such as
 extended attributes, are not explicitly copied.
@@ -69,7 +73,7 @@ Without `--keep`, existing backups are left alone. Positive integers up to
 suffixes are reserved for backups; do not use them for unrelated files or
 another updater's output.
 
-Each invocation holds an exclusive lock on `.<filename>.ibfu-lock` throughout
+Each invocation holds an exclusive lock on `.ibfu/.<filename>.ibfu-lock` throughout
 the download and publication. Runs for the same output wait for one another;
 different outputs can proceed independently. Parent-directory symlink aliases
 share the same lock. The lock file intentionally remains after exit. Removing

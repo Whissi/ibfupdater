@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise real Bash/curl transfers using only temporary files and localhost."""
+import ctypes
 import gzip
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -8,6 +9,8 @@ import shlex
 import shutil
 import signal
 import subprocess
+import struct
+import sys
 import tempfile
 import threading
 import time
@@ -78,7 +81,8 @@ class UpdateTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.output = self.root / 'file.dat'
-        self.meta = self.root / '.file.dat.ibfu-meta'
+        self.internal = self.root / '.ibfu'
+        self.meta = self.internal / '.file.dat.ibfu-meta'
         self.bin = self.root / 'bin'
         self.bin.mkdir()
         self.env = dict(os.environ, PATH=str(self.bin) + ':' + os.environ['PATH'],
@@ -204,7 +208,7 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.backup(1).read_bytes(), b'third\n')
         self.assertEqual(self.backup(2).read_bytes(), b'second\n')
         self.assertFalse(self.backup(3).exists())
-        self.assertFalse(list(self.root.glob('.ibfu.*')))
+        self.assertFalse(list(self.internal.glob('tmp.*')))
 
     def test_rotation_gaps_and_reduced_retention(self):
         self.output.write_bytes(b'current')
@@ -286,8 +290,70 @@ class UpdateTests(unittest.TestCase):
         self.assertNotIn('If-None-Match', self.state['requests'][-1][1])
         self.assertEqual(self.output.read_bytes(), b'first\n')
 
+    def test_state_directory_and_upgrade(self):
+        old_lock = self.root / '.file.dat.ibfu-lock'
+        old_meta = self.root / self.meta.name
+        old_lock.touch()
+        old_meta.write_text('old metadata')
+        self.run_update('--enable-caching')
+        self.assertTrue(old_lock.exists())
+        self.assertEqual(old_meta.read_text(), 'old metadata')
+        self.assertTrue(self.meta.is_file())
+        self.assertTrue((self.internal / old_lock.name).is_file())
+        self.assertEqual(set(self.root.iterdir()),
+                         {self.bin, self.output, self.internal, old_lock, old_meta})
+
+    def test_reserved_and_unsafe_state_paths(self):
+        self.run_update(output=self.internal, code=64)
+        self.internal.write_bytes(b'old')
+        self.run_update(code=74)
+        self.assertEqual(self.internal.read_bytes(), b'old')
+        self.internal.unlink()
+        self.internal.symlink_to(self.bin)
+        self.run_update(code=74)
+        self.assertFalse(list(self.bin.iterdir()))
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux inotify')
+    def test_feed_directory_events(self):
+        self.internal.mkdir(mode=0o700)
+        libc = ctypes.CDLL(None, use_errno=True)
+        fd = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        self.assertGreaterEqual(fd, 0)
+        self.addCleanup(os.close, fd)
+        # MODIFY, ATTRIB, MOVED_FROM, MOVED_TO, CREATE, DELETE
+        mask = 0x02 | 0x04 | 0x40 | 0x80 | 0x100 | 0x200
+        self.assertGreaterEqual(libc.inotify_add_watch(fd, os.fsencode(self.root), mask), 0)
+
+        def events():
+            result = []
+            while True:
+                try:
+                    data = os.read(fd, 65536)
+                except BlockingIOError:
+                    return result
+                pos = 0
+                while pos < len(data):
+                    _, event, _, size = struct.unpack_from('iIII', data, pos)
+                    pos += 16
+                    result.append((event, data[pos:pos + size].rstrip(b'\0')))
+                    pos += size
+
+        published = [(0x80, os.fsencode(self.output.name))]
+        self.state['etag'] = '"v1"'
+        self.run_update('--enable-caching')
+        self.assertEqual(events(), published)
+        self.run_update('--enable-caching')  # 304
+        self.assertEqual(events(), [])
+        self.state['etag'] = '"v2"'  # 200, identical body
+        self.run_update('--enable-caching')
+        self.assertEqual(events(), [])
+        self.state.update(etag='"v3"', body=b'changed')
+        self.run_update('--enable-caching')
+        self.assertEqual(events(), published)
+
     def test_legacy_metadata_and_missing_output(self):
         self.output.write_bytes(b'old')
+        self.internal.mkdir()
         self.meta.write_text('HTTP/1.1 200 OK\r\nETag: "old"\r\n\r\n')
         self.run_update('--enable-caching')
         self.assertNotIn('If-None-Match', self.state['requests'][-1][1])
@@ -309,7 +375,7 @@ class UpdateTests(unittest.TestCase):
                 _, err = self.run_update('--curl-options', '--retry 0', code=2)
                 self.assertTrue(err)
                 self.assertEqual(self.output.read_bytes(), b'old')
-                self.assertFalse(list(self.root.glob('.ibfu.*')))
+                self.assertFalse(list(self.internal.glob('tmp.*')))
 
     def test_curl_exit_status_and_logging(self):
         self.output.write_bytes(b'old')
@@ -397,7 +463,7 @@ exec ''' + shlex.quote(shutil.which('curl')) + ' "$@"')
         self.output.symlink_to(self.root / 'missing')
         self.run_update(code=64)
         self.output.unlink()
-        self.meta.mkdir()
+        self.meta.mkdir(parents=True)
         self.run_update(code=74)
 
     def test_nonregular_backup_preserves_active_file(self):
@@ -414,7 +480,7 @@ exec ''' + shlex.quote(shutil.which('curl')) + ' "$@"')
         self.run_update('--keep-working-dir')
         self.assertEqual(self.output.stat().st_mode & 0o777, 0o640)
         self.assertEqual(self.output.stat().st_uid, before.st_uid)
-        work, = self.root.glob('.ibfu.*')
+        work, = self.internal.glob('tmp.*')
         self.assertEqual(work.stat().st_mode & 0o777, 0o700)
 
     def test_setup_comparison_and_staging_failures(self):
@@ -442,7 +508,7 @@ exec ''' + shlex.quote(shutil.which('curl')) + ' "$@"')
         self.assertIn('was updated', err)
         self.assertIn('recovery files remain', err)
         self.assertEqual(self.output.read_bytes(), b'first\n')
-        work, = self.root.glob('.ibfu.*')
+        work, = self.internal.glob('tmp.*')
         self.assertEqual((work / 'backup.1').read_bytes(), b'old')
 
     def test_metadata_publication_failure_invalidates_old_cache(self):
@@ -493,7 +559,7 @@ exec ''' + shlex.quote(shutil.which('curl')) + ' "$@"')
         _, err = self.run_update('--keep', '1', code=143)
         self.assertIn('was updated', err)
         self.assertEqual(self.output.read_bytes(), b'first\n')
-        work, = self.root.glob('.ibfu.*')
+        work, = self.internal.glob('tmp.*')
         self.assertEqual((work / 'backup.1').read_bytes(), b'old')
 
     def test_cleanup_failure_is_not_logged_as_success(self):
@@ -534,7 +600,7 @@ exec ''' + shlex.quote(shutil.which('curl')) + ' "$@"')
         os.killpg(child.pid, signal.SIGTERM)
         self.finish(child, 143)
         self.assertEqual(self.output.read_bytes(), b'old')
-        self.assertFalse(list(self.root.glob('.ibfu.*')))
+        self.assertFalse(list(self.internal.glob('tmp.*')))
 
     def test_timeout_cleans_up_descendants_even_after_parent_exit(self):
         for exits in (False, True):

@@ -373,7 +373,7 @@ do_set_output_file() {
 
 	local pattern='^.*('"${config[meta_suffix]}"'|ibfu-lock|\.)$'
 	filename=$(basename -- "$rpath" 2>/dev/null) || return 1
-	if [[ "$filename" =~ $pattern ]] ; then
+	if [[ $filename == .ibfu || "$filename" =~ $pattern ]] ; then
 		return 3
 	fi
 
@@ -493,7 +493,24 @@ do_setup_environment() {
 	for command in curl cmp flock awk sha256sum; do
 		command -v "$command" >/dev/null 2>&1 || die $EX_ERROR "Required command ‘$command’ not found in PATH."
 	done
-	config[lock_file]="${config[output_dirname]}/.${config[output_filename]}.ibfu-lock"
+	# Keep internal changes out of non-recursive watches on the output directory.
+	# Concurrent first runs may both attempt to create the same directory.
+	local state_dir="${config[output_dirname]}/.ibfu"
+	if [[ ! -e $state_dir ]]; then
+		mkdir -m 700 -- "$state_dir" 2>/dev/null || [[ -d $state_dir ]] ||
+			die $EX_IOERR "Unable to create state directory ‘$state_dir’."
+	fi
+	[[ -d $state_dir && ! -L $state_dir ]] ||
+		die $EX_IOERR "State path ‘$state_dir’ must be a directory, not a symlink."
+	# A separate mount would let mv fall back to a non-atomic copy.
+	local output_mount state_mount
+	output_mount=$(stat -c '%d:%m' -- "${config[output_dirname]}") ||
+		die $EX_IOERR "Unable to inspect output directory."
+	state_mount=$(stat -c '%d:%m' -- "$state_dir") ||
+		die $EX_IOERR "Unable to inspect output and state directories."
+	[[ $output_mount == "$state_mount" ]] ||
+		die $EX_IOERR "State directory ‘$state_dir’ must be on the output mount."
+	config[lock_file]="$state_dir/.${config[output_filename]}.ibfu-lock"
 	[[ ! -L ${config[lock_file]} && ( ! -e ${config[lock_file]} || -f ${config[lock_file]} ) ]] ||
 		die $EX_IOERR "Lock path is not a regular file."
 	# Keep this inode in place: unlinking a lock file lets waiters lock an old inode.
@@ -504,11 +521,11 @@ do_setup_environment() {
 	[[ ! -L ${config[output_file]} && ( ! -e ${config[output_file]} || -f ${config[output_file]} ) ]] ||
 		die $EX_IOERR "Output is not a regular file."
 	# Same filesystem as the destination, so publication uses an atomic rename.
-	config[working_dir]=$(mktemp -d -- "${config[output_dirname]}/.ibfu.XXXXXXXXXX") ||
+	config[working_dir]=$(mktemp -d -- "$state_dir/tmp.XXXXXXXXXX") ||
 		die $EX_IOERR "Unable to create working directory."
 	[[ -d ${config[working_dir]} ]] || die $EX_IOERR "Working directory does not exist."
 	config[output_file_temp]="${config[working_dir]}/file.temp"
-	config[meta_file]="${config[output_dirname]}/.${config[output_filename]}.${config[meta_suffix]}"
+	config[meta_file]="$state_dir/.${config[output_filename]}.${config[meta_suffix]}"
 	config[meta_file_temp]="${config[working_dir]}/meta.new"
 	[[ ! -L ${config[meta_file]} && ( ! -e ${config[meta_file]} || -f ${config[meta_file]} ) ]] ||
 		die $EX_IOERR "Metadata is not a regular file."
@@ -748,7 +765,7 @@ parse_options() {
 							print_error "Is the file accessible? Check file permission."
 							;;
 						3)
-							print_error "The filename must not end with ‘.’, ‘${config[meta_suffix]}’ or ‘ibfu-lock’."
+							print_error "The filename must not be ‘.ibfu’ or end with ‘.’, ‘${config[meta_suffix]}’ or ‘ibfu-lock’."
 							;;
 						4)
 							print_error "Output directory doesn't exist."
@@ -879,7 +896,7 @@ print_usage() {
 	echo "--enable-caching"
 	echo "	This option enables the intelligent update mechanism. When this option is set,"
 	echo "	the application uses ETag or Last-Modified validation when the HTTP(S) server supports it."
-	echo "	This can avoid downloading unchanged content. Meta data is saved next to the file"
+	echo "	This can avoid downloading unchanged content. Meta data is saved in the .ibfu directory"
 	echo "	(‘.<file>.${config[meta_suffix]}’) and associated with the request and the local file."
 	echo "	Missing, outdated or incompatible meta data causes an unconditional download."
 	echo ""
@@ -895,7 +912,7 @@ print_usage() {
 	echo ""
 	echo "--keep-working-dir"
 	echo "	When set, $PROGRAM_NAME won't remove the working directory at the end."
-	echo "	Useful for debugging. The private working directory is created inside the output directory."
+	echo "	Useful for debugging. The private working directory is created under .ibfu in the output directory."
 	echo ""
 	echo "--logger"
 	echo "	Enables the usage of ‘logger’. Logs summaries of successful or unsuccessful file updates"
@@ -916,8 +933,8 @@ print_usage() {
 	echo "--output <file>"
 	echo "	The path including the filename where the downloaded file should be stored."
 	echo "	The directory must already exist and be writable. The output must be a regular file or a new name."
-	echo "	Symlinks and special files are rejected, as are names ending in ‘.’, ‘ibfu-meta’ or ‘ibfu-lock’."
-	echo "	Updates to the same output wait on ‘.<file>.ibfu-lock’; do not remove this persistent lock file."
+	echo "	.ibfu is reserved. Symlinks and special files are rejected, as are names ending in ‘.’, ‘ibfu-meta’ or ‘ibfu-lock’."
+	echo "	Updates to the same output wait on ‘.ibfu/.<file>.ibfu-lock’; do not remove this persistent lock file."
 	echo "	The active file is replaced atomically. Backups and meta data are finalized separately; an error"
 	echo "	after publication reports that the new file is already active. Staged backups remain for recovery."
 	echo ""
